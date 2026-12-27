@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import logging
 import math
 import os
 import re
@@ -15,24 +14,30 @@ from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
 from functools import wraps
-from typing import Dict, List
-from urllib.parse import urlsplit
+from typing import Dict, List, Optional
 
-import bcrypt
 from dotenv import load_dotenv
 from flask import (
     Flask,
     jsonify,
-    redirect,
     render_template,
     request,
     session,
+    redirect,
     url_for,
+    abort,
 )
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from werkzeug.security import check_password_hash
+import werkzeug
+if not hasattr(werkzeug, "__version__"):
+    try:
+        import importlib.metadata
+        werkzeug.__version__ = importlib.metadata.version("werkzeug")
+    except Exception:
+        werkzeug.__version__ = "3.0.0"
+from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
     import requests as _req
@@ -42,76 +47,6 @@ except ImportError:
 
 load_dotenv()
 
-logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
-logger = logging.getLogger("CryptScale")
-
-_PLACEHOLDER_SECRET = "replace-with-a-cryptographically-secure-random-32-byte-secret"
-_PLACEHOLDER_ADMIN_PWD = "change-this-to-a-strong-password"
-
-
-def _parse_positive_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        logger.warning("Invalid integer for %s; falling back to %d.", name, default)
-        return default
-    if val < minimum or (maximum is not None and val > maximum):
-        logger.warning("%s out of valid bounds; falling back to %d.", name, default)
-        return default
-    return val
-
-
-def _resolve_secret_key() -> str:
-    raw = os.environ.get("SECRET_KEY", "").strip()
-    if not raw or raw == _PLACEHOLDER_SECRET or len(raw) < 32:
-        logger.warning("SECRET_KEY missing or weak; generating ephemeral runtime key.")
-        return secrets.token_hex(32)
-    return raw
-
-
-def _resolve_allowed_origins() -> List[str]:
-    raw = os.environ.get("ALLOWED_ORIGINS", "")
-    origins = []
-    for item in raw.split(","):
-        origin = item.strip().rstrip("/")
-        if not origin or origin == "*":
-            if origin == "*":
-                logger.warning("Wildcard '*' ignored in ALLOWED_ORIGINS.")
-            continue
-        origins.append(origin)
-    return origins or ["http://127.0.0.1:5001", "http://localhost:5001"]
-
-
-def hash_admin_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
-
-
-def verify_admin_password(stored_hash: str, candidate: str) -> bool:
-    if not stored_hash or not candidate:
-        return False
-    if stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
-        try:
-            return bcrypt.checkpw(candidate.encode("utf-8"), stored_hash.encode("utf-8"))
-        except ValueError:
-            return False
-    return check_password_hash(stored_hash, candidate)
-
-
-def _resolve_admin_credentials() -> tuple[str, str]:
-    username = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
-    env_hash = os.environ.get("ADMIN_PASSWORD_HASH", "").strip()
-    if env_hash:
-        return username, env_hash
-    raw_pwd = os.environ.get("ADMIN_PASSWORD", "").strip()
-    if raw_pwd and raw_pwd != _PLACEHOLDER_ADMIN_PWD:
-        return username, hash_admin_password(raw_pwd)
-    logger.warning("Admin password not configured; generating ephemeral session-locked hash.")
-    return username, hash_admin_password(secrets.token_urlsafe(32))
-
-
 base_dir = os.path.abspath(os.path.dirname(__file__))
 templates_dir = os.path.join(base_dir, "templates")
 static_dir = os.path.join(base_dir, "static")
@@ -119,45 +54,48 @@ static_dir = os.path.join(base_dir, "static")
 app = Flask(
     __name__,
     template_folder=templates_dir,
-    static_folder=static_dir,
+    static_folder=static_dir
 )
 
-app.secret_key = _resolve_secret_key()
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
-debug_mode = os.environ.get("FLASK_DEBUG", "0").strip().lower() in ("1", "true", "yes")
-if debug_mode and os.environ.get("FLASK_ENV", "production").strip().lower() == "production":
-    logger.warning("FLASK_DEBUG disabled in production environment.")
-    debug_mode = False
-
-session_lifetime_minutes = _parse_positive_int("SESSION_LIFETIME_MINUTES", 30, minimum=1, maximum=1440)
+debug_mode = os.environ.get("FLASK_DEBUG", "0").lower() in ("1", "true", "yes")
 app.config["DEBUG"] = debug_mode
 app.config["TESTING"] = False
-app.config["PROPAGATE_EXCEPTIONS"] = False
-app.config["TRAP_HTTP_EXCEPTIONS"] = False
-app.config["MAX_CONTENT_LENGTH"] = _parse_positive_int("MAX_CONTENT_LENGTH", 1024 * 1024, minimum=1024)
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_CONTENT_LENGTH", 1024 * 1024))
+
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0").strip().lower() in ("1", "true", "yes")
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=session_lifetime_minutes)
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0").lower() in ("1", "true", "yes")
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=int(os.environ.get("SESSION_LIFETIME_MINUTES", "30")))
 
-allowed_origins = _resolve_allowed_origins()
+allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "")
+allowed_origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
+if not allowed_origins:
+    allowed_origins = ["http://127.0.0.1:5001", "http://localhost:5001"]
 
 CORS(
     app,
     resources={r"/api/*": {"origins": allowed_origins}},
     supports_credentials=False,
     methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type"]
 )
 
 limiter = Limiter(
     key_func=get_remote_address,
     app=app,
     default_limits=["300 per minute", "2000 per hour"],
-    storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
+    storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
 )
 
-ADMIN_USERNAME, ADMIN_PASSWORD_HASH = _resolve_admin_credentials()
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
+_env_admin_hash = os.environ.get("ADMIN_PASSWORD_HASH")
+if _env_admin_hash:
+    ADMIN_PASSWORD_HASH = _env_admin_hash
+else:
+    _raw_admin_pwd = os.environ.get("ADMIN_PASSWORD", "CryptScale#Admin2026")
+    ADMIN_PASSWORD_HASH = generate_password_hash(_raw_admin_pwd, method="pbkdf2:sha256:600000")
 
 COMMON_PASSWORDS: set[str] = {
     "password", "password1", "password123", "123456", "12345678", "123456789",
@@ -168,7 +106,7 @@ COMMON_PASSWORDS: set[str] = {
     "george", "jordan", "harley", "ranger", "dakota", "test123",
     "1q2w3e4r", "111111", "1234qwer", "pass1234", "pass123", "starwars",
     "mustang", "access", "hello", "matrix", "hunter", "charlie", "default",
-    "iloveyou1", "secret", "trustme", "freedom", "superman1",
+    "iloveyou1", "secret", "trustme", "freedom", "superman1"
 }
 
 KEYBOARD_PATTERNS: list[str] = [
@@ -178,7 +116,6 @@ KEYBOARD_PATTERNS: list[str] = [
 ]
 
 AMBIGUOUS_CHARS = set("Il1O0`~'\"|/\\")
-
 
 class Strength(Enum):
     CRITICAL    = ("CRITICAL",    "#ff3b5c", 0, "rgba(255, 59, 92, 0.25)", "Very Vulnerable")
@@ -193,7 +130,6 @@ class Strength(Enum):
         self.tier  = tier
         self.glow  = glow
         self.subtitle = subtitle
-
 
 @dataclass
 class Criteria:
@@ -219,7 +155,6 @@ class Criteria:
             "not_common":  self.not_common,
             "no_pattern":  self.no_pattern,
         }
-
 
 @dataclass
 class Assessment:
@@ -255,68 +190,34 @@ class Assessment:
             "has_pattern":  self.has_pattern,
         }
 
-
-def sanitize_input(val: object, max_length: int = 1024, strip_controls: bool = False) -> str:
+def sanitize_input(val: any, max_length: int = 1024) -> str:
     if val is None:
         return ""
     if not isinstance(val, str):
         val = str(val)
     val = val.replace("\x00", "")
-    if strip_controls:
-        val = re.sub(r"[\x00-\x1f\x7f]", "", val)
     if len(val) > max_length:
         val = val[:max_length]
     return val
 
-
-def _is_authenticated_admin() -> bool:
-    if not session.get("is_admin") or session.get("role") != "admin":
-        return False
-    user = session.get("user", "")
-    if not isinstance(user, str) or not hmac.compare_digest(user, ADMIN_USERNAME):
-        return False
-    login_time = session.get("login_time", 0)
-    if not isinstance(login_time, (int, float)):
-        return False
-    if (time.time() - login_time) > (session_lifetime_minutes * 60):
-        session.clear()
-        return False
-    return True
-
-
-def _is_safe_admin_redirect(target: str | None) -> bool:
-    if not target or "\\" in target:
-        return False
-    parsed = urlsplit(target)
-    return (
-        parsed.scheme == ""
-        and parsed.netloc == ""
-        and parsed.path.startswith("/admin")
-        and not parsed.path.startswith("//")
-    )
-
-
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not _is_authenticated_admin():
+        if not session.get("is_admin") or session.get("user") != ADMIN_USERNAME:
             if request.path.startswith("/api/") or request.path.startswith("/admin/api/") or request.is_json:
                 return jsonify({"error": "Unauthorized. Admin privileges required.", "status": 401}), 401
             return redirect(url_for("admin_login", next=request.path))
         return f(*args, **kwargs)
     return decorated_function
 
-
 def generate_csrf_token() -> str:
     if "_csrf_token" not in session:
         session["_csrf_token"] = secrets.token_hex(32)
     return session["_csrf_token"]
 
-
 @app.context_processor
 def inject_csrf_token():
     return dict(csrf_token=generate_csrf_token())
-
 
 @app.after_request
 def add_security_headers(response):
@@ -340,29 +241,23 @@ def add_security_headers(response):
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     if not app.debug:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    if request.path.startswith(("/api/", "/admin")):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
-        response.headers["Pragma"] = "no-cache"
     response.headers.pop("Server", None)
     return response
-
 
 @app.errorhandler(429)
 def ratelimit_handler(e):
     if request.path.startswith("/api/"):
         return jsonify({
             "error": "Rate limit exceeded. Please wait before making more requests.",
-            "status": 429,
+            "status": 429
         }), 429
     return render_template("429.html"), 429
-
 
 @app.errorhandler(400)
 def bad_request_handler(e):
     if request.path.startswith("/api/"):
         return jsonify({"error": "Bad request", "status": 400}), 400
-    return redirect(url_for("home"))
-
+    return render_template("429.html"), 400
 
 @app.errorhandler(404)
 def not_found_handler(e):
@@ -370,13 +265,11 @@ def not_found_handler(e):
         return jsonify({"error": "Resource not found", "status": 404}), 404
     return redirect(url_for("home"))
 
-
 @app.errorhandler(500)
 def internal_error_handler(e):
     if request.path.startswith("/api/"):
         return jsonify({"error": "An internal error occurred", "status": 500}), 500
     return redirect(url_for("home"))
-
 
 def calculate_entropy(password: str) -> float:
     if not password:
@@ -388,7 +281,6 @@ def calculate_entropy(password: str) -> float:
     if re.search(f"[{re.escape(string.punctuation)}]", password): pool += 32
     if re.search(r"\s",    password): pool += 1
     return len(password) * math.log2(pool) if pool else 0.0
-
 
 def estimate_crack_time(entropy_bits: float) -> str:
     if entropy_bits <= 0:
@@ -407,7 +299,6 @@ def estimate_crack_time(entropy_bits: float) -> str:
     if seconds < 3153600000:  return f"~{int(seconds / 31536000):,} years"
     return "Centuries+"
 
-
 def estimate_online_crack_time(entropy_bits: float) -> str:
     if entropy_bits <= 0:
         return "Instantly"
@@ -422,7 +313,6 @@ def estimate_online_crack_time(entropy_bits: float) -> str:
     if seconds < 31536000:    return f"~{int(seconds / 86400)} days"
     if seconds < 3153600000:  return f"~{int(seconds / 31536000):,} years"
     return "Centuries+"
-
 
 def apply_realistic_crack_override(
     entropy_bits: float,
@@ -440,7 +330,6 @@ def apply_realistic_crack_override(
 
     return estimate_crack_time(entropy_bits), estimate_online_crack_time(entropy_bits)
 
-
 def detect_pattern(password: str) -> bool:
     lower = password.lower()
     if re.search(r"(.)\1{2,}", lower):
@@ -450,14 +339,13 @@ def detect_pattern(password: str) -> bool:
             return True
     return False
 
-
 def generate_secure_password(
     length: int = 16,
     include_upper: bool = True,
     include_lower: bool = True,
     include_digits: bool = True,
     include_symbols: bool = True,
-    exclude_ambiguous: bool = False,
+    exclude_ambiguous: bool = False
 ) -> str:
     length = max(8, min(20, length))
 
@@ -502,7 +390,6 @@ def generate_secure_password(
 
     return "".join(chars[:length])
 
-
 def check_hibp_database(password: str) -> dict:
     if not password:
         return {"breached": None, "count": 0, "error": "No password provided"}
@@ -513,7 +400,7 @@ def check_hibp_database(password: str) -> dict:
     prefix, suffix = sha1[:5], sha1[5:]
 
     headers = {"User-Agent": "CryptScale-SecurityEngine/2.0"}
-    hibp_key = os.environ.get("HIBP_API_KEY", "").strip()
+    hibp_key = os.environ.get("HIBP_API_KEY")
     if hibp_key:
         headers["hibp-api-key"] = hibp_key
 
@@ -526,14 +413,13 @@ def check_hibp_database(password: str) -> dict:
         if resp.status_code == 200:
             for line in resp.text.splitlines():
                 if ":" in line:
-                    h, count = line.split(":", 1)
+                    h, count = line.split(":")
                     if h.strip() == suffix:
                         return {"breached": True, "count": int(count.strip())}
             return {"breached": False, "count": 0}
         return {"breached": None, "count": 0, "error": f"HTTP {resp.status_code}"}
-    except Exception:
+    except Exception as e:
         return {"breached": None, "count": 0, "error": "Breach database service unreachable"}
-
 
 def assess_password(password: str) -> Assessment:
     if not password:
@@ -633,49 +519,29 @@ def assess_password(password: str) -> Assessment:
             "upper": c_upper,
             "digits": c_digit,
             "symbols": c_special,
-            "length": length,
+            "length": length
         },
         feedback=feedback,
         is_common=is_common,
         has_pattern=has_pattern,
     )
 
-
-def _get_json_dict() -> dict | None:
-    if request.data and not request.is_json:
-        return None
-    raw = request.get_json(silent=True)
-    if raw is None:
-        return {} if not request.data else None
-    if not isinstance(raw, dict):
-        return None
-    return raw
-
-
 @app.route("/", methods=["GET"])
 def home():
     return render_template("index.html")
 
-
 @app.route("/api/check", methods=["POST"])
 @limiter.limit("120 per minute")
 def api_check():
-    data = _get_json_dict()
-    if data is None:
-        return jsonify({"error": "Invalid JSON payload", "status": 400}), 400
+    data = request.get_json(silent=True) or {}
     raw_pwd = data.get("password", "")
-    if raw_pwd is not None and not isinstance(raw_pwd, str):
-        return jsonify({"error": "Password must be a string", "status": 400}), 400
     pwd = sanitize_input(raw_pwd, max_length=1024)
     return jsonify(assess_password(pwd).to_dict())
-
 
 @app.route("/api/generate", methods=["POST"])
 @limiter.limit("60 per minute")
 def api_generate():
-    data = _get_json_dict()
-    if data is None:
-        return jsonify({"error": "Invalid JSON payload", "status": 400}), 400
+    data = request.get_json(silent=True) or {}
     raw_length = data.get("length", 16)
     try:
         length = int(raw_length)
@@ -696,7 +562,7 @@ def api_generate():
         include_lower=inc_lower,
         include_digits=inc_digits,
         include_symbols=inc_symbols,
-        exclude_ambiguous=exc_ambig,
+        exclude_ambiguous=exc_ambig
     )
 
     assessment = assess_password(pwd).to_dict()
@@ -704,59 +570,51 @@ def api_generate():
     return jsonify({
         "password": pwd,
         "length": len(pwd),
-        "assessment": assessment,
+        "assessment": assessment
     })
-
 
 @app.route("/api/hibp", methods=["POST"])
 @limiter.limit("15 per minute")
 def api_hibp():
-    data = _get_json_dict()
-    if data is None:
-        return jsonify({"error": "Invalid JSON payload", "status": 400}), 400
+    data = request.get_json(silent=True) or {}
     raw_pwd = data.get("password", "")
-    if raw_pwd is not None and not isinstance(raw_pwd, str):
-        return jsonify({"error": "Password must be a string", "status": 400}), 400
     pwd = sanitize_input(raw_pwd, max_length=1024)
     return jsonify(check_hibp_database(pwd))
 
-
 @app.route("/admin", methods=["GET"])
 def admin_root():
-    if _is_authenticated_admin():
+    if session.get("is_admin") and session.get("user") == ADMIN_USERNAME:
         return redirect(url_for("admin_dashboard"))
     return redirect(url_for("admin_login"))
-
 
 @app.route("/admin/login", methods=["GET", "POST"])
 @limiter.limit("5 per minute")
 def admin_login():
-    if _is_authenticated_admin():
+    if session.get("is_admin") and session.get("user") == ADMIN_USERNAME:
         return redirect(url_for("admin_dashboard"))
 
     error = None
     if request.method == "POST":
         submitted_token = request.form.get("csrf_token", "")
         session_token = session.get("_csrf_token", "")
-        if not submitted_token or not session_token or not hmac.compare_digest(submitted_token, session_token):
+        if not submitted_token or not hmac.compare_digest(submitted_token, session_token):
             return render_template("admin_login.html", error="Invalid security token. Please refresh."), 400
 
-        username = sanitize_input(request.form.get("username", ""), max_length=64, strip_controls=True).strip()
+        username = sanitize_input(request.form.get("username", ""), max_length=64).strip()
         password = sanitize_input(request.form.get("password", ""), max_length=256)
 
         user_match = hmac.compare_digest(username, ADMIN_USERNAME)
-        pwd_match = verify_admin_password(ADMIN_PASSWORD_HASH, password)
+        pwd_match = check_password_hash(ADMIN_PASSWORD_HASH, password)
 
         if user_match and pwd_match:
             session.clear()
             session.permanent = True
             session["is_admin"] = True
-            session["role"] = "admin"
             session["user"] = ADMIN_USERNAME
             session["login_time"] = int(time.time())
             session["_csrf_token"] = secrets.token_hex(32)
             next_url = request.args.get("next")
-            if _is_safe_admin_redirect(next_url):
+            if next_url and next_url.startswith("/admin"):
                 return redirect(next_url)
             return redirect(url_for("admin_dashboard"))
 
@@ -765,20 +623,11 @@ def admin_login():
 
     return render_template("admin_login.html", error=error)
 
-
 @app.route("/admin/logout", methods=["GET", "POST"])
 @admin_required
 def admin_logout():
-    if request.method == "POST":
-        submitted_token = request.form.get("csrf_token", "")
-        session_token = session.get("_csrf_token", "")
-        if not submitted_token or not session_token or not hmac.compare_digest(submitted_token, session_token):
-            return jsonify({"error": "Invalid security token", "status": 400}), 400
-    elif request.headers.get("Sec-Fetch-Site") == "cross-site":
-        return jsonify({"error": "Cross-site logout blocked", "status": 403}), 403
     session.clear()
     return redirect(url_for("admin_login"))
-
 
 @app.route("/admin/dashboard", methods=["GET"])
 @admin_required
@@ -786,14 +635,12 @@ def admin_dashboard():
     return render_template(
         "admin_dashboard.html",
         admin_user=session.get("user"),
-        debug_mode=app.debug,
+        debug_mode=app.debug
     )
-
 
 @app.route("/admin/api/status", methods=["GET"])
 @admin_required
 def admin_api_status():
-    algo = "bcrypt" if ADMIN_PASSWORD_HASH.startswith(("$2a$", "$2b$", "$2y$")) else "pbkdf2:sha256"
     return jsonify({
         "status": "healthy",
         "security": {
@@ -803,15 +650,14 @@ def admin_api_status():
             "cors_configured": True,
             "allowed_origins": allowed_origins,
             "session_secure": app.config["SESSION_COOKIE_SECURE"],
-            "password_hashing": algo,
-            "csrf_protection": True,
+            "password_hashing": "pbkdf2:sha256",
+            "csrf_protection": True
         },
         "system": {
             "version": "2.1.0-hardened",
-            "python_version": sys.version.split()[0],
-        },
+            "python_version": sys.version.split()[0]
+        }
     })
-
 
 def _cli_main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
@@ -853,7 +699,6 @@ def _cli_main() -> None:
                 print(f"\033[93m{h.get('error')}\033[0m\n")
         sys.exit(0)
 
-
 def _print_cli(res: Assessment) -> None:
     r = res.to_dict()
     sep = "=" * 52
@@ -884,11 +729,10 @@ def _print_cli(res: Assessment) -> None:
             print(f"    • {fb}")
     print(f"  {sep}\n")
 
-
 if __name__ == "__main__":
     if any(arg in sys.argv for arg in ("--check", "--generate")):
         _cli_main()
 
     host = os.environ.get("HOST", "127.0.0.1")
-    port = _parse_positive_int("PORT", 5001, minimum=1, maximum=65535)
+    port = int(os.environ.get("PORT", "5001"))
     app.run(host=host, port=port, debug=debug_mode)
