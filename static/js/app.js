@@ -139,7 +139,7 @@ document.addEventListener('DOMContentLoaded', () => {
         })
         .then(res => res.json())
         .then(data => renderAuditorResults(data))
-        .catch(err => console.error('Audit failed:', err));
+        .catch(() => console.error('Audit failed'));
     }
 
     function renderAuditorResults(data) {
@@ -241,7 +241,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
         criteriaPassedCount.textContent = '0 / 6 Passed';
         ['c_len8', 'c_len12', 'c_lower', 'c_upper', 'c_digit', 'c_special'].forEach(id => updateCritRow(id, false));
-        feedbackList.innerHTML = '<li class="feedback-item">Enter a password above to begin deep analysis.</li>';
+        const emptyItem = document.createElement('li');
+        emptyItem.className = 'feedback-item';
+        emptyItem.textContent = 'Enter a password above to begin deep analysis.';
+        feedbackList.replaceChildren(emptyItem);
     }
 
     function scanHibpBreach() {
@@ -371,7 +374,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 genTierBadge.style.background = data.assessment.glow;
             }
         })
-        .catch(err => console.error('Generation failed:', err));
+        .catch(() => console.error('Generation failed'));
     }
 
     function showToast(msg) {

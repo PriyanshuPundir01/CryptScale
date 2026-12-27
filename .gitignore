@@ -1,10 +1,7 @@
-# Secrets and Environment Variables
 .env
 .env.local
 .env.*.local
 *.env
-
-# Python Bytecode and Cache
 __pycache__/
 *.py[cod]
 *$py.class
@@ -25,14 +22,10 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-
-# Virtual Environments
 venv/
 env/
 ENV/
 .venv/
-
-# IDE and Editor configurations
 .vscode/
 .idea/
 *.swp
@@ -40,9 +33,6 @@ ENV/
 *~
 .DS_Store
 Thumbs.db
-
-# Testing and Coverage
 .coverage
 htmlcov/
 .pytest_cache/
-
